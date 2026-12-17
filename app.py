@@ -202,22 +202,61 @@ labels_df['Labels'] = labels_df['Label'].apply(lambda x: [label.strip() for labe
 start_date = '2016-01-01'
 end_date = datetime.datetime.today().strftime('%Y-%m-%d')
 
-@st.cache_data
+@st.cache_data(ttl=900)
 def get_etf_data(tickers, start_date, end_date):
-    data = yf.download(tickers, start=start_date, end=end_date)['Close']
-    return data
+    raw = yf.download(tickers, start=start_date, end=end_date, progress=False)
+    if raw is None or raw.empty or 'Close' not in raw:
+        return pd.DataFrame()
+    prices = raw['Close']
+    if isinstance(prices, pd.Series):
+        prices = prices.to_frame(tickers[0])
+    return prices
+
+
+def load_prices(symbols, start, minimum=1):
+    try:
+        prices = get_etf_data(symbols, start, end_date)
+    except Exception as exc:
+        print(f"Yahoo Finance download failed for {symbols}: {exc}")
+        st.error("Yahoo Finance download failed. Please retry shortly.")
+        st.stop()
+
+    # Remove failed symbols before requiring a shared trading history.
+    prices = prices.dropna(axis=1, thresh=2)
+    if not prices.empty:
+        # Exclude discontinued funds instead of truncating the full backtest.
+        recent = prices.loc[prices.index.max() - pd.offsets.BDay(5):]
+        prices = prices.loc[:, recent.notna().any()]
+    missing = sorted(set(symbols) - set(prices.columns))
+    if len(prices.columns) < minimum:
+        st.error(f"Yahoo Finance returned insufficient prices for {', '.join(missing or symbols)}. "
+                 "Retry in 15 minutes or clear the app cache.")
+        st.stop()
+    if missing:
+        st.warning("Excluded ETFs with insufficient or stale prices: " + ", ".join(missing)
+                   + ". Portfolio results may change.")
+    # Avoid carrying a discontinued ETF past its last quote.
+    last = min(prices[col].last_valid_index() for col in prices)
+    prices = prices.loc[:last].ffill().dropna()
+    if len(prices) < 2:
+        st.error("Insufficient overlapping price history for " + ", ".join(prices.columns))
+        st.stop()
+    prices.index = prices.index.tz_localize(None)
+    return prices
+
 
 with st.spinner('Fetching ETF data from Yahoo Finance...'):
-    data = get_etf_data(tickers, start_date, end_date)
-
-data = data.fillna(method='ffill').dropna()
-data.index = data.index.tz_localize(None)
+    data = load_prices(tickers, start_date, minimum=3)
+    if not (data.index.day == 14).any():
+        st.error("ETF history contains no scheduled rebalancing dates.")
+        st.stop()
+    st.caption(f"ETF price coverage through {data.index.max():%Y-%m-%d}")
 
 available_tickers = data.columns.tolist()
 labels_df = labels_df[labels_df['Ticker'].isin(available_tickers)]
 
 # Prepare daily returns and phases
-daily_returns = data.pct_change().fillna(0)
+daily_returns = data.pct_change(fill_method=None).fillna(0)
 daily_returns.index = daily_returns.index.tz_localize(None)
 pivot_data.index = pivot_data.index.tz_localize(None)
 
@@ -348,17 +387,13 @@ portfolio_returns = (daily_returns * weights_df.shift(1)).sum(axis=1)
 portfolio_cum_returns = (1 + portfolio_returns).cumprod()
 
 # Download MSCI World ETF data
-msci_world = yf.download('URTH', start=portfolio_returns.index.min(), end=end_date)['Close']
-msci_world = msci_world.fillna(method='ffill').dropna()
-msci_world.index = msci_world.index.tz_localize(None)
-msci_world_returns = msci_world.pct_change().fillna(0)
+msci_world = load_prices(['URTH'], portfolio_returns.index.min())['URTH']
+msci_world_returns = msci_world.pct_change(fill_method=None).fillna(0)
 msci_world_cum_returns = (1 + msci_world_returns).cumprod()
 
 # Download SPY ETF data
-spy = yf.download('SPY', start=portfolio_returns.index.min(), end=end_date)['Close']
-spy = spy.fillna(method='ffill').dropna()
-spy.index = spy.index.tz_localize(None)
-spy_returns = spy.pct_change().fillna(0)
+spy = load_prices(['SPY'], portfolio_returns.index.min())['SPY']
+spy_returns = spy.pct_change(fill_method=None).fillna(0)
 spy_cum_returns = (1 + spy_returns).cumprod()
 
 # Calculate rolling window size
@@ -620,7 +655,7 @@ elif selected_section == 'Portfolio Construction':
         lambda x: (x.mean() / x.std()) * np.sqrt(252)
     )
 
-    msci_rolling_sharpe = msci_world_returns.loc[portfolio_returns.index].rolling(window=window_size).apply(
+    msci_rolling_sharpe = msci_world_returns.reindex(portfolio_returns.index).rolling(window=window_size).apply(
         lambda x: (x.mean() / x.std()) * np.sqrt(252)
     )
 
@@ -870,7 +905,7 @@ elif selected_section == 'Mean Portfolio Evolution':
         lambda x: (x.mean() / x.std()) * np.sqrt(252)
     )
     
-    msci_rolling_sharpe_aligned = msci_world_returns.loc[mean_portfolio_returns.index].rolling(window=window_size).apply(
+    msci_rolling_sharpe_aligned = msci_world_returns.reindex(mean_portfolio_returns.index).rolling(window=window_size).apply(
         lambda x: (x.mean() / x.std()) * np.sqrt(252)
     )
     
@@ -948,7 +983,7 @@ elif selected_section == 'Mean Portfolio Evolution':
 
     # Calculate annual returns
     mean_portfolio_annual_returns = (1 + mean_portfolio_returns).resample('Y').prod() - 1
-    msci_annual_returns_aligned = (1 + msci_world_returns.loc[mean_portfolio_returns.index]).resample('Y').prod() - 1
+    msci_annual_returns_aligned = (1 + msci_world_returns.reindex(mean_portfolio_returns.index)).resample('Y').prod() - 1
     spy_annual_returns_aligned = (1 + spy_returns.loc[mean_portfolio_returns.index]).resample('Y').prod() - 1
 
     # Ensure they are Series
